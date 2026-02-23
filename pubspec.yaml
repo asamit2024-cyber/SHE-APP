@@ -1,0 +1,307 @@
+﻿import 'dart:async';
+import 'dart:math';
+
+import 'package:flutter/foundation.dart';
+import 'package:geolocator/geolocator.dart';
+
+import '../ai/threat_analyzer.dart';
+import '../models/detection_log.dart';
+import '../models/safety_status.dart';
+import '../models/trusted_contact.dart';
+import 'ai_detection_service.dart';
+import 'bluetooth_service.dart';
+import 'call_service.dart';
+import 'emergency_storage_service.dart';
+import 'location_service.dart';
+import 'permission_service.dart';
+import 'sms_service.dart';
+
+class AppController extends ChangeNotifier {
+  final PermissionService _permissionService = PermissionService();
+  final LocationService _locationService = LocationService();
+  final SmsService _smsService = SmsService();
+  final CallService _callService = CallService();
+  final BluetoothService _bluetoothService = BluetoothService();
+  final AiDetectionService _aiDetectionService = AiDetectionService();
+  final EmergencyStorageService _storageService = EmergencyStorageService();
+
+  bool darkMode = false;
+  bool aiListening = false;
+  bool watchConnected = false;
+  bool sosFromWatchEnabled = true;
+  bool heartRateMonitoring = true;
+  bool flashBorder = false;
+  bool recordingAudio = false;
+  bool pushAlertSent = false;
+
+  int watchBattery = 0;
+  int heartRate = 72;
+  int alertCountdown = 0;
+
+  String lastThreatLevel = 'Low';
+  String aiStatusText = 'Idle';
+
+  SafetyStatus safetyStatus = SafetyStatus.safe;
+
+  final List<TrustedContact> contacts = [];
+  final List<DetectionLog> detectionLogs = [];
+
+  Position? latestPosition;
+  String latestMapsLink = '';
+  String latestAlertReason = '';
+
+  Timer? _countdownTimer;
+  Timer? _watchHeartbeatTimer;
+
+  bool _abnormalHeart = false;
+  bool _abnormalVoice = false;
+
+  Future<void> initialize() async {
+    await _permissionService.requestCorePermissions();
+    _simulateWatchTelemetry();
+  }
+
+  List<Map<String, dynamic>> get emergencyCache => _storageService.cache;
+
+  TrustedContact? get primaryContact {
+    for (final c in contacts) {
+      if (c.isPrimary) return c;
+    }
+    return null;
+  }
+
+  Future<void> requestPermissions() async {
+    await _permissionService.requestCorePermissions();
+  }
+
+  Future<void> refreshLocationOnly() async {
+    try {
+      latestPosition = await _locationService.getCurrentPosition();
+      latestMapsLink = _locationService.googleMapsLink(latestPosition!);
+    } catch (_) {
+      latestMapsLink = 'Location unavailable';
+    }
+    notifyListeners();
+  }
+
+  void toggleDarkMode(bool value) {
+    darkMode = value;
+    notifyListeners();
+  }
+
+  Future<void> connectWatch() async {
+    final ok = await _bluetoothService.connectToFirstAvailable();
+    watchConnected = ok;
+    watchBattery = ok ? Random().nextInt(31) + 65 : 0;
+    notifyListeners();
+  }
+
+  void setWatchSosEnabled(bool value) {
+    sosFromWatchEnabled = value;
+    notifyListeners();
+  }
+
+  void setHeartRateMonitoring(bool value) {
+    heartRateMonitoring = value;
+    notifyListeners();
+  }
+
+  void updateHeartRate(int bpm) {
+    heartRate = bpm;
+    _abnormalHeart = heartRateMonitoring && bpm > 120;
+
+    if (_abnormalHeart) {
+      latestAlertReason = 'Abnormal heart rate detected ($bpm bpm)';
+      safetyStatus = SafetyStatus.monitoring;
+      startAlertCountdown();
+      if (_abnormalVoice) {
+        triggerSos(auto: true, reason: 'Combined AI threat + abnormal heart rate');
+      }
+    }
+    notifyListeners();
+  }
+
+  Future<void> toggleAiMonitoring(bool enabled) async {
+    if (enabled) {
+      aiListening = true;
+      aiStatusText = 'Listening for threats';
+      notifyListeners();
+      await _aiDetectionService.startListening(_onSpeechResult);
+    } else {
+      aiListening = false;
+      aiStatusText = 'Monitoring disabled';
+      await _aiDetectionService.stopListening();
+      notifyListeners();
+    }
+  }
+
+  void _onSpeechResult(String text, double score) {
+    final level = ThreatAnalyzer.level(score);
+    lastThreatLevel = level;
+    detectionLogs.insert(
+      0,
+      DetectionLog(
+        text: text,
+        score: score,
+        level: level,
+        timestamp: DateTime.now(),
+      ),
+    );
+    if (detectionLogs.length > 20) {
+      detectionLogs.removeLast();
+    }
+
+    if (score >= 0.7) {
+      _abnormalVoice = true;
+      latestAlertReason = 'High threat voice pattern detected';
+      safetyStatus = SafetyStatus.alert;
+      startAlertCountdown();
+      if (_abnormalHeart) {
+        triggerSos(auto: true, reason: 'Combined AI threat + abnormal heart rate');
+      } else {
+        triggerSos(auto: true, reason: 'AI threat score above threshold');
+      }
+    } else if (score >= 0.4) {
+      safetyStatus = SafetyStatus.monitoring;
+      latestAlertReason = 'Medium threat detected';
+      startAlertCountdown();
+    } else if (!_abnormalHeart) {
+      safetyStatus = aiListening ? SafetyStatus.monitoring : SafetyStatus.safe;
+    }
+
+    notifyListeners();
+  }
+
+  void startAlertCountdown() {
+    _countdownTimer?.cancel();
+    alertCountdown = 5;
+    safetyStatus = SafetyStatus.alert;
+    notifyListeners();
+
+    _countdownTimer = Timer.periodic(const Duration(seconds: 1), (timer) {
+      alertCountdown--;
+      notifyListeners();
+      if (alertCountdown <= 0) {
+        timer.cancel();
+        triggerSos(auto: true, reason: 'User did not cancel within 5 seconds');
+      }
+    });
+  }
+
+  void cancelAlertCountdown() {
+    _countdownTimer?.cancel();
+    alertCountdown = 0;
+    _abnormalHeart = false;
+    _abnormalVoice = false;
+    safetyStatus = aiListening ? SafetyStatus.monitoring : SafetyStatus.safe;
+    latestAlertReason = 'Alert cancelled by user';
+    notifyListeners();
+  }
+
+  Future<void> triggerManualSos() async {
+    await triggerSos(auto: false, reason: 'Manual SOS button pressed');
+  }
+
+  Future<void> triggerSosFromWatchButton() async {
+    if (!sosFromWatchEnabled) return;
+    await triggerSos(auto: true, reason: 'Watch hardware button trigger');
+  }
+
+  Future<void> triggerSos({required bool auto, required String reason}) async {
+    _countdownTimer?.cancel();
+    alertCountdown = 0;
+    latestAlertReason = reason;
+    safetyStatus = SafetyStatus.alert;
+    flashBorder = true;
+    recordingAudio = true;
+    pushAlertSent = true;
+
+    try {
+      latestPosition = await _locationService.getCurrentPosition();
+      latestMapsLink = _locationService.googleMapsLink(latestPosition!);
+    } catch (_) {
+      latestMapsLink = 'Location unavailable';
+    }
+
+    final primary = primaryContact;
+    final phones = auto
+        ? contacts.where((c) => c.autoSosEnabled).map((e) => e.phone).toList()
+        : contacts.map((e) => e.phone).toList();
+
+    final message = '[SheShield AI] EMERGENCY\n'
+        'Mode: ${auto ? 'AUTO SOS' : 'MANUAL SOS'}\n'
+        'Reason: $reason\n'
+        'Location: $latestMapsLink\n'
+        'Time: ${DateTime.now()}';
+
+    if (phones.isNotEmpty) {
+      await _smsService.sendEmergencySms(phoneNumbers: phones, message: message);
+    }
+
+    if (primary != null) {
+      await _callService.callNumber(primary.phone);
+    }
+
+    await _storageService.saveEmergency({
+      'time': DateTime.now().toIso8601String(),
+      'auto': auto,
+      'reason': reason,
+      'maps': latestMapsLink,
+      'contacts': contacts.map((e) => e.toJson()).toList(),
+      'audioRecordingStarted': true,
+      'pushAlert': true,
+    });
+
+    notifyListeners();
+
+    Timer(const Duration(seconds: 10), () {
+      flashBorder = false;
+      recordingAudio = false;
+      notifyListeners();
+    });
+  }
+
+  bool addContact(String name, String phone) {
+    if (contacts.length >= 5) return false;
+    contacts.add(TrustedContact(name: name, phone: phone, isPrimary: contacts.isEmpty));
+    notifyListeners();
+    return true;
+  }
+
+  void deleteContact(TrustedContact contact) {
+    contacts.remove(contact);
+    if (contacts.isNotEmpty && contacts.every((c) => !c.isPrimary)) {
+      contacts.first.isPrimary = true;
+    }
+    notifyListeners();
+  }
+
+  void setPrimaryContact(TrustedContact target) {
+    for (final c in contacts) {
+      c.isPrimary = identical(c, target);
+    }
+    notifyListeners();
+  }
+
+  void toggleContactAutoSos(TrustedContact target, bool value) {
+    target.autoSosEnabled = value;
+    notifyListeners();
+  }
+
+  void _simulateWatchTelemetry() {
+    _watchHeartbeatTimer?.cancel();
+    _watchHeartbeatTimer = Timer.periodic(const Duration(seconds: 5), (_) {
+      if (!watchConnected || !heartRateMonitoring) return;
+      final randomized = 70 + Random().nextInt(35);
+      updateHeartRate(randomized);
+    });
+  }
+
+  @override
+  void dispose() {
+    _countdownTimer?.cancel();
+    _watchHeartbeatTimer?.cancel();
+    _aiDetectionService.stopListening();
+    super.dispose();
+  }
+}
